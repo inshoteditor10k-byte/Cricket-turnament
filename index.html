@@ -470,6 +470,21 @@
                         </div>
                     </div>
 
+                    <!-- 3-Second Active Undo Banner / Bar -->
+                    <div id="scorer-undo-container" class="hidden bg-gradient-to-r from-red-950/80 via-orange-950/90 to-amber-950/80 border border-orange-500/60 p-2.5 rounded-xl flex items-center justify-between shadow-xl transition-all duration-300">
+                        <div class="flex items-center space-x-2">
+                            <span class="relative flex h-2.5 w-2.5">
+                                <span class="animate-ping absolute inline-flex h-full w-full rounded-full bg-orange-400 opacity-75"></span>
+                                <span class="relative inline-flex rounded-full h-2.5 w-2.5 bg-orange-500"></span>
+                            </span>
+                            <span class="text-[10px] text-gray-200 font-bold uppercase tracking-wider">Ball Recorded</span>
+                        </div>
+                        <button id="btn-scorer-undo" onclick="executeUndoAction()" class="px-3.5 py-1.5 bg-gradient-to-r from-red-600 to-orange-600 hover:from-red-700 hover:to-orange-700 active:scale-95 text-white font-black text-xs rounded-lg uppercase tracking-wider shadow-md flex items-center space-x-1.5 transition">
+                            <i class="fa-solid fa-rotate-left text-xs"></i>
+                            <span id="undo-button-text">UNDO (3s)</span>
+                        </button>
+                    </div>
+
                     <!-- Keyboard Grid layout -->
                     <div class="space-y-3">
                         <label class="block text-[10px] font-bold uppercase tracking-widest font-semibold font-sans text-gray-400">Event Transition Controller</label>
@@ -1359,6 +1374,7 @@
         let isCurrentUserAdmin = false;
         let activeTab = 'home';
         let allLeagues = {};
+        let usersEmailCache = {}; // Cache to resolve actual league creator emails in real-time
         let activeBroadcastInterval = null;
         let rotationTimer = null;
         let cameraCodes = [];
@@ -1376,6 +1392,19 @@
         // Admin League Editor Active State
         let adminEditingLeagueId = null;
         let adminActiveRequestId = null;
+
+        // ==========================================
+        // 3-SECOND UNDO ENGINE STATE REPOSITORY
+        // ==========================================
+        let lastScoringSnapshot = null;
+        let lastScoringLeagueId = null;
+        let lastScoringFixtureIndex = null;
+        let lastFixtureSnapshot = null;
+        let lastPlayerStatsSnapshot = null;
+        let undoTimer = null;
+        let undoInterval = null;
+        let undoSecondsLeft = 3;
+        let isUndoInProgress = false;
 
         // Razorpay Dynamic Key State (Fetched from Firebase admin_config/razorpay/key_id)
         let razorpayKeyId = "rzp_test_placeholder";
@@ -1446,6 +1475,17 @@
             // Native fullscreen change listener to reset UI state if user exits via ESC/hardware gesture
             document.addEventListener("fullscreenchange", handleFullscreenChange);
             document.addEventListener("webkitfullscreenchange", handleFullscreenChange);
+
+            // Listen to users directory to dynamically resolve Creator Emails in real-time
+            db.ref('users').on('value', snap => {
+                const usersVal = snap.val() || {};
+                Object.keys(usersVal).forEach(uid => {
+                    if (usersVal[uid] && usersVal[uid].email) {
+                        usersEmailCache[uid] = usersVal[uid].email;
+                    }
+                });
+                renderLeaguesList();
+            });
 
             auth.onAuthStateChanged(user => {
                 currentUser = user;
@@ -1730,16 +1770,11 @@
                 status: "verifying"
             });
 
-            // Fallback immediate verifier if server function runs synchronously or via RTDB trigger:
-            // Ensures exact amount matching in paise integer
             setTimeout(() => {
                 payRef.once('value', snap => {
                     const data = snap.val();
-                    // If backend approved or needs fallback confirmation
                     if (data && (data.status === "approved" || data.status === "verifying")) {
-                        // Double check amount safety on client
                         if (data.expected_amount_paise !== expectedPaise) {
-                            // Amount mismatch! Security failure
                             payRef.update({
                                 status: "rejected_amount_mismatch",
                                 auditNote: `Expected: ${expectedPaise} paise, but mismatch encountered!`
@@ -1759,8 +1794,6 @@
                         userRef.transaction(userData => {
                             if (userData) {
                                 userData.rupee_balance = parseFloat(((userData.rupee_balance || 0) + rewardAmount).toFixed(2));
-                                
-                                // Randomized cashback drawer bonus (1% to 10%)
                                 const cashbackPct = (Math.floor(Math.random() * 10) + 1) / 100;
                                 const cashbackReward = parseFloat((rewardAmount * cashbackPct).toFixed(2));
                                 userData.pending_cashback_claim = parseFloat(((userData.pending_cashback_claim || 0) + cashbackReward).toFixed(2));
@@ -1991,7 +2024,6 @@
                     referenceId = selectedRadio.value;
                     if (issueType === "Your League" && allLeagues[referenceId] && allLeagues[referenceId].metadata) {
                         leagueName = allLeagues[referenceId].metadata.name || "";
-                        // Strict ownership check: User can only select their own league
                         const owner = allLeagues[referenceId].metadata.ownerId || allLeagues[referenceId].metadata.creatorUid;
                         if (owner !== currentUser.uid && !isCurrentUserAdmin) {
                             alert("Security alert: You can only request changes for tournaments created by you.");
@@ -2019,21 +2051,18 @@
                 leagueName: leagueName,
                 referenceId: referenceId,
                 description: description,
-                status: "pending", // "pending" | "in_review" | "resolved"
+                status: "pending",
                 adminMessage: "",
                 adminResponse: "",
                 timestamp: Date.now()
             };
 
-            // 1. Save in reports collection
             db.ref(`reports/${reportId}`).set(payload)
                 .then(() => {
-                    // 2. If it's a league edit request, additionally store under league_edit_requests for specialized Admin queue
                     if (issueType === "Your League") {
                         db.ref(`league_edit_requests/${reportId}`).set(payload);
                     }
 
-                    // 3. Dispatch real-time Admin notification + Android FCM push trigger
                     sendAdminNotification(issueType === "Your League" ? "new_league_edit_request" : "new_support_report", {
                         reportId: reportId,
                         leagueId: referenceId,
@@ -2163,7 +2192,6 @@
                 saveResolveBtn.classList.add("hidden");
             }
 
-            // Populate teams & players editor
             const teamsContainer = document.getElementById("admin-edit-teams-container");
             teamsContainer.innerHTML = "";
             (league.teams || []).forEach((team, tIdx) => {
@@ -2255,7 +2283,6 @@
             updates[`leagues/${adminEditingLeagueId}/teams`] = updatedTeams;
 
             db.ref().update(updates).then(() => {
-                // If resolving a user request ticket
                 if (markResolved && adminActiveRequestId) {
                     const adminMsg = document.getElementById("admin-edit-response-msg").value.trim() || "Your league changes have been reviewed and applied by the admin.";
                     
@@ -2271,7 +2298,6 @@
                         resolvedAt: Date.now()
                     });
 
-                    // Send resolution notification to user
                     db.ref(`reports/${adminActiveRequestId}`).once('value', rSnap => {
                         const rData = rSnap.val();
                         if (rData && rData.userId) {
@@ -2505,7 +2531,6 @@
             const userText = input.value.trim();
             if (!userText) return;
 
-            // Display User Message
             messagesContainer.innerHTML += `
                 <div class="flex items-start justify-end space-x-2">
                     <div class="bg-orange-600 text-white p-2.5 rounded-2xl rounded-tr-none text-[11px] max-w-[85%] leading-relaxed shadow font-semibold">
@@ -2517,7 +2542,6 @@
             input.value = "";
             messagesContainer.scrollTop = messagesContainer.scrollHeight;
 
-            // Loading indicator placeholder
             const loadingMsgId = 'ai-loading-' + Date.now();
             messagesContainer.innerHTML += `
                 <div id="${loadingMsgId}" class="flex items-start space-x-2 max-w-[85%] animate-fade-in">
@@ -2551,7 +2575,6 @@
                 return `Aap abhi Guest Mode mein hain. Apne personal account stats, wallet balance, aur tournament features use karne ke liye pehle Google Sign-In karein! 🔑`;
             }
 
-            // Security Check
             const lowerText = userPrompt.toLowerCase();
             if (lowerText.includes("password") || lowerText.includes("private email") || lowerText.includes("dusre ka account")) {
                 return `⚠️ <strong>Security Policy:</strong> Shailesh AI kisi bhi doosre user ke private personal details (Email ID, Password, Phone Number) share nahi kar sakta. Aap sirf apne account stats aur public tournament information pooch sakte hain.`;
@@ -2563,7 +2586,6 @@
                 return `⚠️ Gemini API Key is not configured by admin in Firebase (at admin_config/ai_config/api_key). Please ask admin to set up the API key.`;
             }
 
-            // Construct User Personal Context
             const depBal = document.getElementById("dropdown-deposit-balance")?.textContent || "0.00";
             const claimable = document.getElementById("pending-cashback-indicator")?.textContent || "0.00";
             const userName = currentUser.displayName || "User";
@@ -2664,7 +2686,8 @@ Answer concisely and politely in natural Hinglish or English formatted with HTML
         }
 
         function escapeHtml(str) {
-            return str.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+            if (!str) return "";
+            return String(str).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
         }
 
         // Feature 1: AI Report Description Generator Button (Powered by Gemini / Context)
@@ -2711,7 +2734,6 @@ Write ONLY 2-3 short polite sentences explaining what changes or help is needed.
                 }
             }
 
-            // Fallback template generator
             let generatedMsg = "";
             if (issueType === "Your League") {
                 generatedMsg = selectedLabelText 
@@ -2752,7 +2774,6 @@ Write ONLY 2-3 short polite sentences explaining what changes or help is needed.
             videoRotationMode = true;
             updateRotationButtonsUI(true);
 
-            // Attempt browser native Fullscreen API first
             const requestFs = box.requestFullscreen || box.webkitRequestFullscreen || box.mozRequestFullScreen || box.msRequestFullscreen;
             if (requestFs) {
                 try {
@@ -2760,12 +2781,10 @@ Write ONLY 2-3 short polite sentences explaining what changes or help is needed.
                 } catch (e) {}
             }
 
-            // Attempt Screen Orientation lock to landscape if supported
             if (screen.orientation && screen.orientation.lock) {
                 screen.orientation.lock("landscape").catch(() => {});
             }
 
-            // Check if device orientation is still portrait without orientation lock
             const isPortrait = window.innerHeight > window.innerWidth;
             if (isPortrait && !(screen.orientation && screen.orientation.type && screen.orientation.type.includes('landscape'))) {
                 box.classList.remove("spectator-fullscreen-native");
@@ -2775,11 +2794,9 @@ Write ONLY 2-3 short polite sentences explaining what changes or help is needed.
                 box.classList.add("spectator-fullscreen-native");
             }
 
-            // Apply fit styling to video & images
             const mediaElements = box.querySelectorAll("video, img, canvas");
             mediaElements.forEach(el => el.classList.add("spectator-fullscreen-video-fit"));
 
-            // Show floating fullscreen exit button
             const exitOverlayBtn = document.getElementById("fullscreen-overlay-exit-btn");
             if (exitOverlayBtn) exitOverlayBtn.classList.remove("hidden");
         }
@@ -2795,7 +2812,6 @@ Write ONLY 2-3 short polite sentences explaining what changes or help is needed.
                 mediaElements.forEach(el => el.classList.remove("spectator-fullscreen-video-fit"));
             }
 
-            // Exit native fullscreen if active
             const isNativeFs = document.fullscreenElement || document.webkitFullscreenElement || document.mozFullScreenElement || document.msFullscreenElement;
             if (isNativeFs) {
                 const exitFs = document.exitFullscreen || document.webkitExitFullscreen || document.mozCancelFullScreen || document.msExitFullscreen;
@@ -2806,14 +2822,12 @@ Write ONLY 2-3 short polite sentences explaining what changes or help is needed.
                 }
             }
 
-            // Unlock screen orientation if supported
             if (screen.orientation && screen.orientation.unlock) {
                 try {
                     screen.orientation.unlock();
                 } catch (e) {}
             }
 
-            // Hide floating fullscreen exit button
             const exitOverlayBtn = document.getElementById("fullscreen-overlay-exit-btn");
             if (exitOverlayBtn) exitOverlayBtn.classList.add("hidden");
         }
@@ -3058,7 +3072,6 @@ Write ONLY 2-3 short polite sentences explaining what changes or help is needed.
             }
         }
 
-        // Cashback claimed directly to Wallet Deposit Balance
         function claimCashbackToWallet() {
             if (!currentUser) return;
             const userRef = db.ref(`users/${currentUser.uid}`);
@@ -3527,6 +3540,8 @@ Write ONLY 2-3 short polite sentences explaining what changes or help is needed.
                     return (currentBal || 0) - totalCost;
                 }).then(() => {
                     const newLeagueId = 'league_' + Date.now();
+                    const creatorActualEmail = (currentUser && currentUser.email) ? currentUser.email : "";
+
                     const newLeagueData = {
                         metadata: {
                             id: newLeagueId,
@@ -3534,6 +3549,7 @@ Write ONLY 2-3 short polite sentences explaining what changes or help is needed.
                             shortName: shortName,
                             ownerId: currentUser.uid,
                             creatorUid: currentUser.uid,
+                            creatorEmail: creatorActualEmail, // Stored to accurately display creator email
                             oversLimit: oversLimit,
                             playersCount: playersCount,
                             startDate: startDate || new Date().toISOString().split('T')[0],
@@ -3631,6 +3647,27 @@ Write ONLY 2-3 short polite sentences explaining what changes or help is needed.
                     const shortName = league.metadata ? (league.metadata.shortName || generateShortName(league.metadata.name)) : "IPC";
                     const name = league.metadata ? (league.metadata.name || "Unnamed League") : "Unnamed League";
 
+                    // Resolve creator email
+                    let creatorEmail = (league.metadata && league.metadata.creatorEmail) || "";
+                    if (!creatorEmail && league.metadata) {
+                        const ownerUid = league.metadata.ownerId || league.metadata.creatorUid;
+                        if (ownerUid && usersEmailCache[ownerUid]) {
+                            creatorEmail = usersEmailCache[ownerUid];
+                        }
+                    }
+
+                    let creatorEmailHTML = "";
+                    if (creatorEmail && creatorEmail.trim() !== "" && creatorEmail.includes("@")) {
+                        creatorEmailHTML = `
+                            <div class="mt-0.5 mb-1.5 flex items-center">
+                                <a href="mailto:${escapeHtml(creatorEmail)}" onclick="event.stopPropagation();" class="inline-flex items-center space-x-1 text-[10px] text-gray-400 hover:text-orange-400 font-semibold transition truncate max-w-full">
+                                    <i class="fa-solid fa-envelope text-[9px] text-orange-500 flex-shrink-0"></i>
+                                    <span class="truncate underline decoration-gray-700 hover:decoration-orange-500">${escapeHtml(creatorEmail)}</span>
+                                </a>
+                            </div>
+                        `;
+                    }
+
                     let liveScoreHTML = "";
                     if (league.liveMatch && league.liveMatch.active) {
                         const lm = league.liveMatch;
@@ -3649,7 +3686,7 @@ Write ONLY 2-3 short polite sentences explaining what changes or help is needed.
                     }
 
                     container.innerHTML += `
-                        <div class="bg-gray-955 border border-gray-800 hover:border-orange-500/50 rounded-2xl p-4 space-y-3 transition shadow-lg font-sans">
+                        <div class="bg-gray-955 border border-gray-800 hover:border-orange-500/50 rounded-2xl p-4 space-y-2.5 transition shadow-lg font-sans">
                             <div class="flex items-center justify-between">
                                 ${activeLabel}
                                 <div class="flex items-center space-x-2">
@@ -3661,13 +3698,16 @@ Write ONLY 2-3 short polite sentences explaining what changes or help is needed.
                                     </button>
                                 </div>
                             </div>
-                            <h3 class="text-base font-black tracking-tight line-clamp-1 text-white">${name}</h3>
+                            <div>
+                                <h3 class="text-base font-black tracking-tight line-clamp-1 text-white">${name}</h3>
+                                ${creatorEmailHTML}
+                            </div>
                             ${liveScoreHTML}
                             <div class="flex justify-between items-center text-[10px] text-gray-400">
                                 <span class="font-semibold">Overs: ${oversLimit} | Teams: ${teamCount}</span>
                                 <span class="font-mono text-orange-400 font-bold">${startDate}</span>
                             </div>
-                            <button onclick="launchLiveSpectator('${key}')" class="w-full py-2 bg-gray-850 hover:bg-orange-600 hover:text-white transition font-bold rounded-xl text-[11px] flex items-center justify-center space-x-1.5 text-white shadow-lg">
+                            <button onclick="launchLiveSpectator('${key}')" class="w-full py-2 bg-gray-855 hover:bg-orange-600 hover:text-white transition font-bold rounded-xl text-[11px] flex items-center justify-center space-x-1.5 text-white shadow-lg">
                                 <span>View Broadcast</span>
                                 <i class="fa-solid fa-arrow-right text-xs"></i>
                             </button>
@@ -3744,6 +3784,28 @@ Write ONLY 2-3 short polite sentences explaining what changes or help is needed.
                 const shortName = league.metadata ? (league.metadata.shortName || generateShortName(league.metadata.name)) : "IPC";
                 const name = league.metadata ? (league.metadata.name || "Unnamed League") : "Unnamed League";
 
+                // Resolve real Creator Email from metadata or users cache
+                let creatorEmail = (league.metadata && league.metadata.creatorEmail) || "";
+                if (!creatorEmail && league.metadata) {
+                    const ownerUid = league.metadata.ownerId || league.metadata.creatorUid;
+                    if (ownerUid && usersEmailCache[ownerUid]) {
+                        creatorEmail = usersEmailCache[ownerUid];
+                    }
+                }
+
+                // Construct clickable mailto link only if valid email exists
+                let creatorEmailHTML = "";
+                if (creatorEmail && creatorEmail.trim() !== "" && creatorEmail.includes("@")) {
+                    creatorEmailHTML = `
+                        <div class="mt-0.5 mb-1.5 flex items-center">
+                            <a href="mailto:${escapeHtml(creatorEmail)}" onclick="event.stopPropagation();" class="inline-flex items-center space-x-1.5 text-[11px] text-gray-400 hover:text-orange-400 font-semibold tracking-wide transition truncate max-w-full">
+                                <i class="fa-solid fa-envelope text-[10px] text-orange-500 flex-shrink-0"></i>
+                                <span class="truncate underline decoration-gray-700 hover:decoration-orange-500">${escapeHtml(creatorEmail)}</span>
+                            </a>
+                        </div>
+                    `;
+                }
+
                 const isSaved = isLeagueSaved(key);
                 const bellClass = isSaved ? "fa-solid fa-bell text-yellow-500 text-sm cursor-pointer ml-2" : "fa-regular fa-bell text-gray-400 hover:text-yellow-500 text-sm cursor-pointer ml-2";
 
@@ -3765,7 +3827,7 @@ Write ONLY 2-3 short polite sentences explaining what changes or help is needed.
                 }
 
                 grid.innerHTML += `
-                    <div class="bg-gray-900 border border-gray-800 hover:border-orange-500/50 rounded-2xl p-4 space-y-3 transition shadow-xl font-sans">
+                    <div class="bg-gray-900 border border-gray-800 hover:border-orange-500/50 rounded-2xl p-4 space-y-2.5 transition shadow-xl font-sans">
                         <div class="flex items-center justify-between">
                             ${activeLabel}
                             <div class="flex items-center space-x-2">
@@ -3777,7 +3839,10 @@ Write ONLY 2-3 short polite sentences explaining what changes or help is needed.
                                 </button>
                             </div>
                         </div>
-                        <h3 class="text-base font-black tracking-tight line-clamp-1 text-white">${name}</h3>
+                        <div>
+                            <h3 class="text-base font-black tracking-tight line-clamp-1 text-white">${name}</h3>
+                            ${creatorEmailHTML}
+                        </div>
                         ${liveScoreHTML}
                         <div class="flex justify-between items-center text-[10px] text-gray-400">
                             <span class="font-semibold">Overs: ${oversLimit} | Teams: ${teamCount}</span>
@@ -3803,7 +3868,6 @@ Write ONLY 2-3 short polite sentences explaining what changes or help is needed.
                 const league = allLeagues[key];
                 const isOwner = league && league.metadata && (league.metadata.ownerId === currentUser.uid || league.metadata.creatorUid === currentUser.uid);
                 
-                // Regular users see their own leagues; Admins can manage all leagues
                 if (league && typeof league === 'object' && league.metadata && (isOwner || isCurrentUserAdmin)) {
                     count++;
                     
@@ -3957,6 +4021,9 @@ Write ONLY 2-3 short polite sentences explaining what changes or help is needed.
             selectedScorerMatchIndex = parseInt(matchIndex);
             const match = league.fixtures[selectedScorerMatchIndex];
 
+            // Reset undo UI if switching or opening console
+            resetUndoSystem();
+
             document.getElementById("scorer-match-teams").textContent = `${match.homeTeam} vs ${match.awayTeam}`;
             document.getElementById("scorer-console-view").classList.remove("hidden");
             document.getElementById("managed-leagues-container").classList.add("hidden");
@@ -3992,6 +4059,7 @@ Write ONLY 2-3 short polite sentences explaining what changes or help is needed.
 
         function exitScorerConsole() {
             stopDirectScorerCam();
+            resetUndoSystem();
             
             if (selectedScorerLeagueId) {
                 db.ref(`leagues/${selectedScorerLeagueId}/liveMatch`).off('value');
@@ -4003,6 +4071,142 @@ Write ONLY 2-3 short polite sentences explaining what changes or help is needed.
             selectedScorerLeagueId = null;
             selectedScorerMatchIndex = null;
             renderManagedLeagues();
+        }
+
+        // ==========================================
+        // 3-SECOND UNDO ENGINE CORE CONTROLLERS
+        // ==========================================
+        function resetUndoSystem() {
+            if (undoTimer) clearTimeout(undoTimer);
+            if (undoInterval) clearInterval(undoInterval);
+            undoTimer = null;
+            undoInterval = null;
+            lastScoringSnapshot = null;
+            lastScoringLeagueId = null;
+            lastScoringFixtureIndex = null;
+            lastFixtureSnapshot = null;
+            lastPlayerStatsSnapshot = null;
+            isUndoInProgress = false;
+            const container = document.getElementById("scorer-undo-container");
+            if (container) container.classList.add("hidden");
+        }
+
+        function recordActionForUndo(leagueId, matchIdx, preActionLiveMatch) {
+            if (!preActionLiveMatch) return;
+            
+            // Cancel any pending countdowns from previous action
+            if (undoTimer) clearTimeout(undoTimer);
+            if (undoInterval) clearInterval(undoInterval);
+
+            lastScoringSnapshot = JSON.parse(JSON.stringify(preActionLiveMatch));
+            lastScoringLeagueId = leagueId;
+            lastScoringFixtureIndex = matchIdx;
+
+            if (allLeagues[leagueId] && allLeagues[leagueId].fixtures && allLeagues[leagueId].fixtures[matchIdx]) {
+                lastFixtureSnapshot = JSON.parse(JSON.stringify(allLeagues[leagueId].fixtures[matchIdx]));
+            } else {
+                lastFixtureSnapshot = null;
+            }
+
+            if (allLeagues[leagueId] && allLeagues[leagueId].playerStats) {
+                lastPlayerStatsSnapshot = JSON.parse(JSON.stringify(allLeagues[leagueId].playerStats));
+            } else {
+                lastPlayerStatsSnapshot = null;
+            }
+
+            startUndoCountdown();
+        }
+
+        function startUndoCountdown() {
+            undoSecondsLeft = 3;
+            const undoContainer = document.getElementById("scorer-undo-container");
+            const undoBtnText = document.getElementById("undo-button-text");
+
+            if (undoContainer && undoBtnText) {
+                undoBtnText.textContent = `UNDO (3s)`;
+                undoContainer.classList.remove("hidden");
+
+                undoInterval = setInterval(() => {
+                    undoSecondsLeft--;
+                    if (undoSecondsLeft > 0) {
+                        undoBtnText.textContent = `UNDO (${undoSecondsLeft}s)`;
+                    } else {
+                        clearInterval(undoInterval);
+                        undoInterval = null;
+                    }
+                }, 1000);
+
+                undoTimer = setTimeout(() => {
+                    if (undoContainer) undoContainer.classList.add("hidden");
+                    lastScoringSnapshot = null;
+                    lastScoringLeagueId = null;
+                    lastScoringFixtureIndex = null;
+                    lastFixtureSnapshot = null;
+                    lastPlayerStatsSnapshot = null;
+                    undoTimer = null;
+                }, 3000);
+            }
+        }
+
+        function executeUndoAction() {
+            if (isUndoInProgress || !lastScoringSnapshot || !lastScoringLeagueId) return;
+            isUndoInProgress = true;
+
+            // Clear timers immediately
+            if (undoTimer) clearTimeout(undoTimer);
+            if (undoInterval) clearInterval(undoInterval);
+            undoTimer = null;
+            undoInterval = null;
+
+            // Dismiss any popups/modals triggered by the undone ball
+            const wicketModal = document.getElementById("wicket-modal");
+            if (wicketModal) wicketModal.classList.add("hidden");
+
+            const nbModal = document.getElementById("no-ball-runs-modal");
+            if (nbModal) nbModal.classList.add("hidden");
+
+            const bowlerModal = document.getElementById("bowler-change-modal");
+            if (bowlerModal) bowlerModal.classList.add("hidden");
+
+            const batsmanModal = document.getElementById("batsman-replacement-modal");
+            if (batsmanModal) batsmanModal.classList.add("hidden");
+
+            const breakModal = document.getElementById("break-ad-modal");
+            if (breakModal) breakModal.classList.add("hidden");
+
+            const targetLeagueId = lastScoringLeagueId;
+            const targetMatchIdx = lastScoringFixtureIndex;
+            const restoredLiveMatch = lastScoringSnapshot;
+            const restoredFixture = lastFixtureSnapshot;
+            const restoredPlayerStats = lastPlayerStatsSnapshot;
+
+            // Hide undo banner
+            const undoContainer = document.getElementById("scorer-undo-container");
+            if (undoContainer) undoContainer.classList.add("hidden");
+
+            // Prepare atomic multi-path update to restore exact database state
+            const updates = {};
+            updates[`leagues/${targetLeagueId}/liveMatch`] = restoredLiveMatch;
+
+            if (restoredFixture && targetMatchIdx !== null && targetMatchIdx !== undefined) {
+                updates[`leagues/${targetLeagueId}/fixtures/${targetMatchIdx}`] = restoredFixture;
+            }
+
+            if (restoredPlayerStats) {
+                updates[`leagues/${targetLeagueId}/playerStats`] = restoredPlayerStats;
+            }
+
+            db.ref().update(updates).then(() => {
+                lastScoringSnapshot = null;
+                lastScoringLeagueId = null;
+                lastScoringFixtureIndex = null;
+                lastFixtureSnapshot = null;
+                lastPlayerStatsSnapshot = null;
+                isUndoInProgress = false;
+            }).catch(err => {
+                console.error("Undo Firebase update exception: ", err);
+                isUndoInProgress = false;
+            });
         }
 
         function executeCoinFlip() {
@@ -4199,8 +4403,14 @@ Write ONLY 2-3 short polite sentences explaining what changes or help is needed.
             const league = allLeagues[selectedScorerLeagueId];
             if (!league) return;
 
+            let preStateSnapshot = null;
+
             db.ref(`leagues/${selectedScorerLeagueId}/liveMatch`).transaction(data => {
                 if (data) {
+                    if (!preStateSnapshot) {
+                        preStateSnapshot = JSON.parse(JSON.stringify(data));
+                    }
+
                     const bowler = data.currentBowler;
                     if (bowler) {
                         data.bowlerStats = data.bowlerStats || {};
@@ -4278,6 +4488,11 @@ Write ONLY 2-3 short polite sentences explaining what changes or help is needed.
                 if (committed && snapshot.exists()) {
                     const data = snapshot.val();
                     
+                    // Trigger 3-Second Undo Countdown on successful score update
+                    if (preStateSnapshot) {
+                        recordActionForUndo(selectedScorerLeagueId, selectedScorerMatchIndex, preStateSnapshot);
+                    }
+
                     if (runs === 4 || runs === 6) {
                         triggerOverlayBroadcast(selectedScorerLeagueId, runs === 4 ? "SUPER FOUR!" : "MAXIMUM SIX!", `${runs} Runs Scored!`);
                     }
@@ -4298,8 +4513,14 @@ Write ONLY 2-3 short polite sentences explaining what changes or help is needed.
             const parsed = parseInt(count);
             if (!isNaN(parsed) && parsed >= 0) {
                 const league = allLeagues[selectedScorerLeagueId];
+                let preStateSnapshot = null;
+
                 db.ref(`leagues/${selectedScorerLeagueId}/liveMatch`).transaction(data => {
                     if (data) {
+                        if (!preStateSnapshot) {
+                            preStateSnapshot = JSON.parse(JSON.stringify(data));
+                        }
+
                         const bowler = data.currentBowler;
                         if (bowler) {
                             data.bowlerStats = data.bowlerStats || {};
@@ -4367,6 +4588,12 @@ Write ONLY 2-3 short polite sentences explaining what changes or help is needed.
                 }, (error, committed, snapshot) => {
                     if (committed && snapshot.exists()) {
                         const data = snapshot.val();
+
+                        // Trigger 3-Second Undo Countdown on successful score update
+                        if (preStateSnapshot) {
+                            recordActionForUndo(selectedScorerLeagueId, selectedScorerMatchIndex, preStateSnapshot);
+                        }
+
                         if (data.needsBowlerChange && data.active && !data.needsSuperOverTrigger && !data.needsInning2Lineup) {
                             setTimeout(() => {
                                 triggerBreakAdOverlay("Over Completed 🔄", () => {
@@ -4386,8 +4613,14 @@ Write ONLY 2-3 short polite sentences explaining what changes or help is needed.
             if (type === 'NB') {
                 document.getElementById('no-ball-runs-modal').classList.remove('hidden');
             } else {
+                let preStateSnapshot = null;
+
                 db.ref(`leagues/${selectedScorerLeagueId}/liveMatch`).transaction(data => {
                     if (data) {
+                        if (!preStateSnapshot) {
+                            preStateSnapshot = JSON.parse(JSON.stringify(data));
+                        }
+
                         const bowler = data.currentBowler;
                         if (bowler) {
                             data.bowlerStats = data.bowlerStats || {};
@@ -4419,6 +4652,10 @@ Write ONLY 2-3 short polite sentences explaining what changes or help is needed.
                         evaluateMatchProgress(data, league);
                     }
                     return data;
+                }, (error, committed) => {
+                    if (committed && preStateSnapshot) {
+                        recordActionForUndo(selectedScorerLeagueId, selectedScorerMatchIndex, preStateSnapshot);
+                    }
                 });
             }
         }
@@ -4428,8 +4665,14 @@ Write ONLY 2-3 short polite sentences explaining what changes or help is needed.
             const league = allLeagues[selectedScorerLeagueId];
             if (!league) return;
 
+            let preStateSnapshot = null;
+
             db.ref(`leagues/${selectedScorerLeagueId}/liveMatch`).transaction(data => {
                 if (data) {
+                    if (!preStateSnapshot) {
+                        preStateSnapshot = JSON.parse(JSON.stringify(data));
+                    }
+
                     const penalty = 1;
                     const totalExtraRuns = penalty + runsScored;
 
@@ -4487,6 +4730,10 @@ Write ONLY 2-3 short polite sentences explaining what changes or help is needed.
                     evaluateMatchProgress(data, league);
                 }
                 return data;
+            }, (error, committed) => {
+                if (committed && preStateSnapshot) {
+                    recordActionForUndo(selectedScorerLeagueId, selectedScorerMatchIndex, preStateSnapshot);
+                }
             });
         }
 
@@ -4548,8 +4795,14 @@ Write ONLY 2-3 short polite sentences explaining what changes or help is needed.
             const league = allLeagues[selectedScorerLeagueId];
             if (!league) return;
 
+            let preStateSnapshot = null;
+
             db.ref(`leagues/${selectedScorerLeagueId}/liveMatch`).transaction(data => {
                 if (data) {
+                    if (!preStateSnapshot) {
+                        preStateSnapshot = JSON.parse(JSON.stringify(data));
+                    }
+
                     if (data.freeHit && type !== 'Run Out') {
                         const bowler = data.currentBowler;
                         if (bowler) {
@@ -4651,6 +4904,12 @@ Write ONLY 2-3 short polite sentences explaining what changes or help is needed.
             }, (error, committed, snapshot) => {
                 if (committed && snapshot.exists()) {
                     const data = snapshot.val();
+                    
+                    // Trigger 3-Second Undo Countdown on wicket fall
+                    if (preStateSnapshot) {
+                        recordActionForUndo(selectedScorerLeagueId, selectedScorerMatchIndex, preStateSnapshot);
+                    }
+
                     triggerOverlayBroadcast(selectedScorerLeagueId, "WICKET DISMISSAL!", type);
 
                     if (data.active && !data.needsSuperOverTrigger) {
