@@ -1670,188 +1670,211 @@
             selectedActivePlan = null;
         }
 
-        function launchRazorpayCheckout() {
+        async function launchRazorpayCheckout() {
             if (!selectedActivePlan || !currentUser) return;
 
-            const name = document.getElementById("razorpay-user-name").value.trim() || currentUser.displayName || "User";
-            const email = document.getElementById("razorpay-user-email").value.trim() || currentUser.email || "billing@indiaplaycricket.com";
-            const phone = document.getElementById("razorpay-user-phone").value.trim() || "9999999999";
-
-            const exactAmountRupees = selectedActivePlan.price;
-            // Exact calculation in Integer Paise
+            const payBtn = document.getElementById("btn-trigger-razorpay");
+            const loader = document.getElementById("razorpay-verification-loader");
+            const name = document.getElementById("razorpay-user-name")?.value.trim() || currentUser.displayName || "User";
+            const email = document.getElementById("razorpay-user-email")?.value.trim() || currentUser.email || "";
+            const phone = document.getElementById("razorpay-user-phone")?.value.trim() || "";
+            const planSnapshot = { ...selectedActivePlan };
+            const exactAmountRupees = Number(planSnapshot.price);
             const exactAmountPaise = Math.round(exactAmountRupees * 100);
-            const paymentId = 'pay_' + Date.now() + '_' + Math.floor(Math.random() * 1000);
 
-            // 1. Create client-side initiated intent in Firebase (Server / Cloud Function will verify)
-            const paymentRecord = {
-                paymentId: paymentId,
-                userId: currentUser.uid,
-                userName: name,
-                userEmail: email,
-                userPhone: phone,
-                planId: selectedActivePlan.id,
-                planName: selectedActivePlan.name || "",
-                coinsDisplay: selectedActivePlan.coinsDisplay || "Not Available",
-                price: exactAmountRupees,
-                expected_amount_paise: exactAmountPaise,
-                reward: selectedActivePlan.reward,
-                gateway: "razorpay",
-                status: "initiated",
-                timestamp: Date.now()
-            };
+            if (!Number.isFinite(exactAmountPaise) || exactAmountPaise <= 0 || !planSnapshot.id) {
+                alert("Invalid payment plan. Please refresh and select the plan again.");
+                return;
+            }
 
-            db.ref(`payments/${paymentId}`).set(paymentRecord).then(() => {
-                sendAdminNotification("new_purchase_initiated", {
-                    paymentId: paymentId,
-                    title: `Recharge Initiated: ₹${exactAmountRupees.toFixed(2)}`,
-                    message: `${name} started Razorpay checkout for Plan ${selectedActivePlan.name || selectedActivePlan.id}`
-                });
-            });
-
-            // 2. Configure Razorpay Checkout options
-            const options = {
-                key: razorpayKeyId,
-                amount: exactAmountPaise, // In paise
-                currency: "INR",
-                name: "India Play Cricket",
-                description: `${selectedActivePlan.name} (${selectedActivePlan.coinsDisplay})`,
-                image: "https://img.icons8.com/color/150/cricket.png",
-                prefill: {
-                    name: name,
-                    email: email,
-                    contact: phone
-                },
-                theme: {
-                    color: "#ea580c" // orange-600
-                },
-                modal: {
-                    ondismiss: function() {
-                        db.ref(`payments/${paymentId}`).update({
-                            status: "cancelled",
-                            cancelledAt: Date.now()
-                        });
-                        sendAdminNotification("failed_payment", {
-                            paymentId: paymentId,
-                            title: `Payment Dismissed: ₹${exactAmountRupees.toFixed(2)}`,
-                            message: `${name} closed Razorpay checkout before completing.`
-                        });
-                    }
-                },
-                handler: function(response) {
-                    // Payment successful on Razorpay side
-                    handleRazorpaySuccessCallback(paymentId, exactAmountRupees, exactAmountPaise, selectedActivePlan.reward, response);
-                }
-            };
+            const backendBase = (razorpayBackendUrl || "https://cricket-payment-api.growtrading453.workers.dev").replace(/\/+$/, "");
+            if (payBtn) payBtn.setAttribute("disabled", "true");
+            if (loader) {
+                loader.classList.remove("hidden");
+                const msg = loader.querySelector("p");
+                if (msg) msg.textContent = "Creating secure Razorpay order...";
+            }
 
             try {
+                // Get a fresh Firebase sign-in token; Worker verifies this token before creating an order.
+                const idToken = await currentUser.getIdToken(true);
+                const createResponse = await fetch(`${backendBase}/create-order`, {
+                    method: "POST",
+                    headers: {
+                        "Content-Type": "application/json",
+                        "Authorization": `Bearer ${idToken}`
+                    },
+                    body: JSON.stringify({
+                        planId: String(planSnapshot.id),
+                        name,
+                        email,
+                        phone
+                    })
+                });
+
+                const orderData = await createResponse.json().catch(() => ({}));
+                if (!createResponse.ok || !orderData.success || !orderData.orderId || !orderData.paymentId || !orderData.keyId) {
+                    throw new Error(orderData.error || orderData.message || "Secure order creation failed. Please try again.");
+                }
+
+                const orderAmount = Number(orderData.amount);
+                if (!Number.isFinite(orderAmount) || orderAmount !== exactAmountPaise) {
+                    throw new Error("Server amount does not match the selected plan. Payment was stopped for safety.");
+                }
+
+                const paymentId = orderData.paymentId;
+                if (loader) loader.classList.add("hidden");
+                sendAdminNotification("new_purchase_initiated", {
+                    paymentId,
+                    title: `Payment Order Created: ₹${exactAmountRupees.toFixed(2)}`,
+                    message: `${name} created a secure Razorpay order for ${orderData.planName || planSnapshot.name || "selected plan"}.`
+                });
+
+                const options = {
+                    key: orderData.keyId,
+                    amount: orderAmount,
+                    currency: orderData.currency || "INR",
+                    order_id: orderData.orderId,
+                    name: "India Play Cricket",
+                    description: orderData.planName || planSnapshot.name || "Payment",
+                    image: "https://img.icons8.com/color/150/cricket.png",
+                    prefill: { name, email, contact: phone },
+                    theme: { color: "#ea580c" },
+                    modal: {
+                        ondismiss: function() {
+                            db.ref(`payments/${paymentId}`).update({ status: "checkout_closed", cancelledAt: Date.now() }).catch(() => {});
+                            sendAdminNotification("failed_payment", {
+                                paymentId,
+                                title: `Payment Checkout Closed: ₹${exactAmountRupees.toFixed(2)}`,
+                                message: `${name} closed Razorpay checkout before completing payment.`
+                            });
+                            if (payBtn) payBtn.removeAttribute("disabled");
+                        }
+                    },
+                    handler: function(response) {
+                        handleRazorpaySuccessCallback(
+                            paymentId,
+                            orderData.orderId,
+                            exactAmountRupees,
+                            exactAmountPaise,
+                            Number(planSnapshot.reward),
+                            response,
+                            planSnapshot
+                        );
+                    }
+                };
+
                 const rzp = new Razorpay(options);
-                rzp.on('payment.failed', function(response) {
-                    console.error("Razorpay Payment Failure: ", response.error);
+                rzp.on("payment.failed", function(response) {
+                    const err = response.error || {};
                     db.ref(`payments/${paymentId}`).update({
                         status: "failed",
-                        errorCode: response.error.code,
-                        errorDescription: response.error.description,
+                        errorCode: err.code || "PAYMENT_FAILED",
+                        errorDescription: err.description || "Razorpay payment failed",
                         failedAt: Date.now()
-                    });
+                    }).catch(() => {});
                     sendAdminNotification("failed_payment", {
-                        paymentId: paymentId,
-                        title: `Payment Failed: ${response.error.description || 'Transaction error'}`,
-                        message: `Code: ${response.error.code}, Source: ${response.error.source}`
+                        paymentId,
+                        title: `Payment Failed: ${err.description || "Transaction error"}`,
+                        message: `Code: ${err.code || "N/A"}, Source: ${err.source || "Razorpay"}`
                     });
-                    alert(`Payment Failed: ${response.error.description || 'Unknown error'}`);
+                    alert(`Payment Failed: ${err.description || "Please try another payment method."}`);
+                    if (payBtn) payBtn.removeAttribute("disabled");
                 });
                 rzp.open();
             } catch (err) {
-                alert("Razorpay checkout failed to load: " + err.message);
+                console.error("Secure Razorpay order error:", err);
+                if (loader) loader.classList.add("hidden");
+                if (payBtn) payBtn.removeAttribute("disabled");
+                alert("Payment could not be started: " + (err.message || "Please try again."));
             }
         }
 
-        // Handle Razorpay response and execute Exact Amount Verification
-        function handleRazorpaySuccessCallback(paymentId, expectedRupees, expectedPaise, rewardAmount, razorpayData) {
+        // Verify every successful Checkout response directly with the Cloudflare Worker.
+        // A client-side Checkout success is NOT treated as a verified payment.
+        async function handleRazorpaySuccessCallback(paymentId, orderId, expectedRupees, expectedPaise, rewardAmount, razorpayData, planSnapshot) {
             const loader = document.getElementById("razorpay-verification-loader");
             const payBtn = document.getElementById("btn-trigger-razorpay");
-            if (loader) loader.classList.remove("hidden");
+            if (loader) {
+                loader.classList.remove("hidden");
+                const msg = loader.querySelector("p");
+                if (msg) msg.textContent = "Verifying payment securely with Razorpay...";
+            }
             if (payBtn) payBtn.setAttribute("disabled", "true");
 
-            // Register verification payload for Cloud Function / Server verification queue
-            const verificationPayload = {
-                paymentId: paymentId,
-                userId: currentUser.uid,
-                razorpay_payment_id: razorpayData.razorpay_payment_id,
-                razorpay_order_id: razorpayData.razorpay_order_id || "direct_checkout",
-                razorpay_signature: razorpayData.razorpay_signature || "signature_received",
-                expected_amount_paise: expectedPaise,
-                expected_rupees: expectedRupees,
-                reward_amount: rewardAmount,
-                status: "verifying",
-                submittedAt: Date.now()
-            };
+            try {
+                if (!currentUser) throw new Error("Please sign in again to verify this payment.");
+                if (!razorpayData || !razorpayData.razorpay_payment_id || !razorpayData.razorpay_signature) {
+                    throw new Error("Razorpay did not return the required payment verification details.");
+                }
 
-            // Write verification intent to backend queue
-            db.ref(`payment_verifications/${paymentId}`).set(verificationPayload);
-
-            // Listen for verification result from backend
-            const payRef = db.ref(`payments/${paymentId}`);
-            payRef.update({
-                razorpay_payment_id: razorpayData.razorpay_payment_id,
-                razorpay_order_id: razorpayData.razorpay_order_id || null,
-                razorpay_signature: razorpayData.razorpay_signature || null,
-                status: "verifying"
-            });
-
-            setTimeout(() => {
-                payRef.once('value', snap => {
-                    const data = snap.val();
-                    if (data && (data.status === "approved" || data.status === "verifying")) {
-                        if (data.expected_amount_paise !== expectedPaise) {
-                            payRef.update({
-                                status: "rejected_amount_mismatch",
-                                auditNote: `Expected: ${expectedPaise} paise, but mismatch encountered!`
-                            });
-                            sendAdminNotification("payment_verification_problem", {
-                                paymentId: paymentId,
-                                title: "CRITICAL: Payment Amount Mismatch!",
-                                message: `Audit alert on payment ID ${paymentId}. Expected paise: ${expectedPaise}.`
-                            });
-                            alert("Security alert: Payment amount could not be verified. Administrator notified.");
-                            closeRazorpayCheckoutModal();
-                            return;
-                        }
-
-                        // Atomic transaction to credit Deposit Balance
-                        const userRef = db.ref(`users/${currentUser.uid}`);
-                        userRef.transaction(userData => {
-                            if (userData) {
-                                userData.rupee_balance = parseFloat(((userData.rupee_balance || 0) + rewardAmount).toFixed(2));
-                                const cashbackPct = (Math.floor(Math.random() * 10) + 1) / 100;
-                                const cashbackReward = parseFloat((rewardAmount * cashbackPct).toFixed(2));
-                                userData.pending_cashback_claim = parseFloat(((userData.pending_cashback_claim || 0) + cashbackReward).toFixed(2));
-                                userData.payment_status = "SUCCESS";
-                            }
-                            return userData;
-                        }, (err, committed) => {
-                            if (committed) {
-                                payRef.update({
-                                    status: "approved",
-                                    verifiedAt: Date.now(),
-                                    creditedAmount: rewardAmount
-                                });
-
-                                sendAdminNotification("successful_payment", {
-                                    paymentId: paymentId,
-                                    title: `Recharge Verified: ₹${expectedRupees.toFixed(2)}`,
-                                    message: `${currentUser.displayName || 'User'} successfully recharged ₹${rewardAmount.toFixed(2)} (Razorpay ID: ${razorpayData.razorpay_payment_id})`
-                                });
-
-                                closeRazorpayCheckoutModal();
-                                showPaymentSuccessPopup();
-                            } else {
-                                alert("Failed to complete credit transaction: " + (err ? err.message : "Aborted"));
-                            }
-                        });
-                    }
+                const idToken = await currentUser.getIdToken(true);
+                const backendBase = (razorpayBackendUrl || "https://cricket-payment-api.growtrading453.workers.dev").replace(/\/+$/, "");
+                const verifyResponse = await fetch(`${backendBase}/verify-payment`, {
+                    method: "POST",
+                    headers: {
+                        "Content-Type": "application/json",
+                        "Authorization": `Bearer ${idToken}`
+                    },
+                    body: JSON.stringify({
+                        paymentId,
+                        razorpay_order_id: razorpayData.razorpay_order_id || orderId,
+                        razorpay_payment_id: razorpayData.razorpay_payment_id,
+                        razorpay_signature: razorpayData.razorpay_signature
+                    })
                 });
-            }, 1200);
+
+                const verifyData = await verifyResponse.json().catch(() => ({}));
+                if (!verifyResponse.ok || !verifyData.success || verifyData.verified !== true || verifyData.status !== "approved") {
+                    throw new Error(verifyData.error || verifyData.message || "Razorpay could not confirm this payment as captured. No balance was added.");
+                }
+                if (verifyData.amount !== undefined && Number(verifyData.amount) !== expectedPaise) {
+                    throw new Error("Verified payment amount does not match this plan. No balance was added.");
+                }
+
+                // Only after the Worker confirms the captured payment do we update the existing app wallet.
+                // Do not write a fake verification status or signature from the browser.
+                const userRef = db.ref(`users/${currentUser.uid}`);
+                userRef.transaction(userData => {
+                    if (userData) {
+                        userData.rupee_balance = parseFloat(((Number(userData.rupee_balance) || 0) + (Number(rewardAmount) || 0)).toFixed(2));
+                        const cashbackPct = (Math.floor(Math.random() * 10) + 1) / 100;
+                        const cashbackReward = parseFloat(((Number(rewardAmount) || 0) * cashbackPct).toFixed(2));
+                        userData.pending_cashback_claim = parseFloat(((Number(userData.pending_cashback_claim) || 0) + cashbackReward).toFixed(2));
+                        userData.payment_status = "SUCCESS";
+                    }
+                    return userData;
+                }, (err, committed) => {
+                    if (err || !committed) {
+                        console.error("Wallet update after verified payment failed:", err);
+                        alert("Payment is verified, but wallet update did not complete. Please contact support with Payment ID: " + paymentId);
+                        if (loader) loader.classList.add("hidden");
+                        if (payBtn) payBtn.removeAttribute("disabled");
+                        return;
+                    }
+
+                    db.ref(`payments/${paymentId}`).update({
+                        clientWalletUpdateCompleted: true,
+                        walletUpdatedAt: Date.now(),
+                        creditedAmount: Number(rewardAmount) || 0,
+                        razorpay_payment_id: razorpayData.razorpay_payment_id
+                    }).catch(() => {});
+
+                    sendAdminNotification("successful_payment", {
+                        paymentId,
+                        title: `Razorpay Payment Verified: ₹${expectedRupees.toFixed(2)}`,
+                        message: `${currentUser.displayName || "User"} completed a server-verified Razorpay payment (Payment ID: ${razorpayData.razorpay_payment_id}).`
+                    });
+                    if (loader) loader.classList.add("hidden");
+                    closeRazorpayCheckoutModal();
+                    showPaymentSuccessPopup();
+                });
+            } catch (err) {
+                console.error("Razorpay verification failed:", err);
+                if (loader) loader.classList.add("hidden");
+                if (payBtn) payBtn.removeAttribute("disabled");
+                alert("Payment verification failed: " + (err.message || "Please contact support."));
+            }
         }
 
         // ==========================================
@@ -7016,4 +7039,4 @@ Write ONLY 2-3 short polite sentences explaining what changes or help is needed.
         }
     </script>
 </body>
-</html>
+                                </html>
