@@ -137,7 +137,7 @@
             box-shadow: 0 0 35px #8b5cf6, 0 0 70px #3b82f6;
             border: 3px solid #ffffff;
             text-shadow: 3px 3px 6px rgba(0,0,0,0.9);
-            animation: pop-zoom 0.4s ease-out forwards;
+            animation: pop-zoom 0.4s cubic-bezier(0.175, 0.885, 0.32, 1.275) forwards;
         }
         .glow-freehit {
             background: linear-gradient(135deg, #facc15, #ca8a04);
@@ -909,10 +909,13 @@
                 <button onclick="closeRazorpayCheckoutModal()" class="text-gray-400 hover:text-white text-[10px] font-bold bg-gray-800 px-2.5 py-1 rounded-lg">Close</button>
             </div>
 
-            <div class="p-3 bg-black/45 border border-gray-800 rounded-xl">
+            <div class="p-3 bg-black/45 border border-gray-800 rounded-xl text-left">
                 <span class="text-[10px] text-gray-400 uppercase tracking-widest font-black block">Selected Package</span>
                 <h4 id="modal-plan-name" class="text-xs font-black text-white mt-1">₹50 Package</h4>
-                <span class="text-orange-500 font-extrabold text-sm" id="modal-plan-price">Pay ₹50.00</span>
+                <div class="flex items-center justify-between mt-2 pt-1.5 border-t border-gray-800">
+                    <span class="text-orange-500 font-extrabold text-sm" id="modal-plan-price">Pay ₹50.00</span>
+                    <span class="text-yellow-400 font-black text-xs font-mono" id="modal-plan-coins"></span>
+                </div>
             </div>
 
             <div class="space-y-3 text-left">
@@ -1614,7 +1617,7 @@
         // ==========================================
         // 5. RAZORPAY CHECKOUT & EXACT VERIFICATION
         // ==========================================
-        function selectPlanForPurchase(planId, price, reward) {
+        function selectPlanForPurchase(planId, price, reward, coinsDisplay, planName) {
             if (isFirewallBlocked) {
                 alert(`RECHARGE REQUIRED: IPC Firewall has suspended gateway transactions due to: ${firewallReason}`);
                 return;
@@ -1624,10 +1627,30 @@
                 return;
             }
 
-            selectedActivePlan = { id: planId, price: price, reward: reward };
+            const safePlanName = planName || `Plan ₹${price.toFixed(0)}`;
+            const safeCoinsDisplay = coinsDisplay || "Not Available";
+
+            selectedActivePlan = { 
+                id: planId, 
+                price: price, 
+                reward: reward,
+                name: safePlanName,
+                coinsDisplay: safeCoinsDisplay
+            };
             
-            document.getElementById("modal-plan-name").textContent = `₹${reward.toFixed(2)} Balance Package`;
+            document.getElementById("modal-plan-name").textContent = safePlanName;
             document.getElementById("modal-plan-price").textContent = `Pay ₹${price.toFixed(2)}`;
+
+            const modalCoinsEl = document.getElementById("modal-plan-coins");
+            if (modalCoinsEl) {
+                if (safeCoinsDisplay !== "Not Available") {
+                    modalCoinsEl.innerHTML = `<i class="fa-solid fa-coins text-yellow-500 mr-1"></i>${escapeHtml(safeCoinsDisplay)}`;
+                    modalCoinsEl.className = "text-yellow-400 font-black text-xs font-mono";
+                } else {
+                    modalCoinsEl.textContent = "Coins: Not Available";
+                    modalCoinsEl.className = "text-gray-400 font-bold text-[10px] font-sans";
+                }
+            }
             
             const nameInput = document.getElementById("razorpay-user-name");
             const emailInput = document.getElementById("razorpay-user-email");
@@ -1667,6 +1690,8 @@
                 userEmail: email,
                 userPhone: phone,
                 planId: selectedActivePlan.id,
+                planName: selectedActivePlan.name || "",
+                coinsDisplay: selectedActivePlan.coinsDisplay || "Not Available",
                 price: exactAmountRupees,
                 expected_amount_paise: exactAmountPaise,
                 reward: selectedActivePlan.reward,
@@ -1679,7 +1704,7 @@
                 sendAdminNotification("new_purchase_initiated", {
                     paymentId: paymentId,
                     title: `Recharge Initiated: ₹${exactAmountRupees.toFixed(2)}`,
-                    message: `${name} started Razorpay checkout for Plan ID ${selectedActivePlan.id}`
+                    message: `${name} started Razorpay checkout for Plan ${selectedActivePlan.name || selectedActivePlan.id}`
                 });
             });
 
@@ -1689,7 +1714,7 @@
                 amount: exactAmountPaise, // In paise
                 currency: "INR",
                 name: "India Play Cricket",
-                description: `₹${selectedActivePlan.reward.toFixed(2)} Balance Recharge Package`,
+                description: `${selectedActivePlan.name} (${selectedActivePlan.coinsDisplay})`,
                 image: "https://img.icons8.com/color/150/cricket.png",
                 prefill: {
                     name: name,
@@ -3741,11 +3766,11 @@ Write ONLY 2-3 short polite sentences explaining what changes or help is needed.
                     renderSavedLeaguesList();
                 }
                 if (activeTab === 'created') {
-                    renderManagedLeagues();
-                }
-                purgeExpiredArchivedVideos();
-            });
-        }
+                        renderManagedLeagues();
+                    }
+                    purgeExpiredArchivedVideos();
+                });
+            }
 
         function renderLeaguesList() {
             const grid = document.getElementById("leagues-grid");
@@ -6830,18 +6855,54 @@ Write ONLY 2-3 short polite sentences explaining what changes or help is needed.
 
             keys.forEach(key => {
                 const plan = plans[key];
-                const price = parseFloat(plan.price || 0);
+                if (!plan || typeof plan !== 'object') return;
+
+                const price = parseFloat(plan.price || plan.amount || 0);
                 const reward = parseFloat(plan.reward_rupees || plan.reward || 0);
                 
+                // Read actual coins quantity strictly from Firebase plan properties
+                let coinsVal = null;
+                if (plan.coins !== undefined && plan.coins !== null && String(plan.coins).trim() !== "") {
+                    coinsVal = plan.coins;
+                } else if (plan.coins_quantity !== undefined && plan.coins_quantity !== null && String(plan.coins_quantity).trim() !== "") {
+                    coinsVal = plan.coins_quantity;
+                } else if (plan.coinsQuantity !== undefined && plan.coinsQuantity !== null && String(plan.coinsQuantity).trim() !== "") {
+                    coinsVal = plan.coinsQuantity;
+                } else if (plan.coin_count !== undefined && plan.coin_count !== null && String(plan.coin_count).trim() !== "") {
+                    coinsVal = plan.coin_count;
+                } else if (plan.reward_coins !== undefined && plan.reward_coins !== null && String(plan.reward_coins).trim() !== "") {
+                    coinsVal = plan.reward_coins;
+                } else if (plan.coin !== undefined && plan.coin !== null && String(plan.coin).trim() !== "") {
+                    coinsVal = plan.coin;
+                }
+
+                const coinsDisplay = (coinsVal !== null && !isNaN(Number(coinsVal)))
+                    ? `${Number(coinsVal)} Coins`
+                    : (coinsVal !== null ? `${coinsVal} Coins` : "Not Available");
+
+                const planName = plan.name || plan.title || plan.plan_name || `Plan ₹${price.toFixed(0)}`;
+
                 const disabledAttr = isFirewallBlocked ? "disabled" : "";
                 const opacityClass = isFirewallBlocked ? "opacity-40" : "";
                 const buttonLabel = isFirewallBlocked ? "Suspended" : `Buy at ₹${price.toFixed(2)}`;
+
+                const coinsBadge = coinsDisplay !== "Not Available"
+                    ? `<div class="mt-1 flex items-center justify-center space-x-1 bg-yellow-500/10 border border-yellow-500/30 px-2 py-0.5 rounded-lg text-yellow-400 font-black text-xs font-mono">
+                         <i class="fa-solid fa-coins text-[10px] text-yellow-500"></i>
+                         <span>${escapeHtml(coinsDisplay)}</span>
+                       </div>`
+                    : `<div class="mt-1 flex items-center justify-center space-x-1 bg-gray-800/70 border border-gray-700/60 px-2 py-0.5 rounded-lg text-gray-400 font-bold text-[10px] font-sans">
+                         <span>Coins: Not Available</span>
+                       </div>`;
                 
                 container.innerHTML += `
-                    <div onclick="selectPlanForPurchase('${key}', ${price}, ${reward})" class="bg-black border border-gray-800 rounded-xl p-3 text-center cursor-pointer hover:border-orange-500/50 transition ${opacityClass}">
-                        <span class="text-[8px] text-gray-400 uppercase tracking-widest font-black block font-sans">Credit wallet</span>
-                        <h4 class="text-xs font-black text-white mt-1">₹${reward.toFixed(2)}</h4>
-                        <button ${disabledAttr} class="mt-2.5 w-full py-1.5 bg-orange-600 hover:bg-orange-700 font-bold rounded-lg text-[9px] text-white transition font-sans">${buttonLabel}</button>
+                    <div onclick="selectPlanForPurchase('${key}', ${price}, ${reward}, '${escapeHtml(coinsDisplay)}', '${escapeHtml(planName)}')" class="bg-black border border-gray-800 rounded-xl p-3 text-center cursor-pointer hover:border-orange-500/50 transition ${opacityClass}">
+                        <span class="text-[9px] text-orange-400 font-bold uppercase tracking-wider block font-sans truncate">${escapeHtml(planName)}</span>
+                        <div class="my-1.5 flex flex-col items-center justify-center">
+                            <h4 class="text-base font-black text-white font-mono">₹${price.toFixed(2)}</h4>
+                            ${coinsBadge}
+                        </div>
+                        <button ${disabledAttr} class="mt-2 w-full py-1.5 bg-orange-600 hover:bg-orange-700 font-bold rounded-lg text-[9px] text-white transition font-sans">${buttonLabel}</button>
                     </div>
                 `;
             });
